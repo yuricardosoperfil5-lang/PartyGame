@@ -75,6 +75,7 @@ var require_minigames = __commonJS({
     var rankDesc = (list, key) => list.map((a) => ({ id: a.id, value: a[key], rank: 1 + list.filter((o) => o[key] > a[key]).length })).sort((a, b) => a.rank - b.rank);
     [
       ["corrida", "Corrida nas Alturas", "Pule pelas plataformas at\xE9 o topo. Cair leva ao \xFAltimo checkpoint."],
+      ["obstaculos", "Corrida de Obst\xE1culos", "Desvie de barras girat\xF3rias, muros e p\xEAndulos at\xE9 a chegada. Quem \xE9 atingido pode cair!"],
       ["escorregadio", "Ch\xE3o Escorregadio", "Arena de gelo: derrube os outros e fique em p\xE9."],
       ["cristais", "Ca\xE7a aos Cristais", "Colete mais cristais que todo mundo antes do tempo acabar."],
       ["instaveis", "Plataformas Inst\xE1veis", "As plataformas caem depois que voc\xEA pisa."],
@@ -111,6 +112,76 @@ var require_minigames = __commonJS({
         let t0 = 0;
         return {
           blueprint: { type: "race", platforms: plats, checkpoints: cps, killDepth: 8, spawns: [0, 1, 2, 3].map((s) => spot(0, s)) },
+          start(now) {
+            t0 = now;
+          },
+          onState(p, st, now) {
+            const pr = prog[p.id];
+            if (!pr || pr.t !== null) return;
+            const nx = cps[pr.cp + 1];
+            if (nx !== void 0) {
+              const pl = plats[nx];
+              if (Math.hypot(st.x - pl.x, st.z - pl.z) <= pl.r + 0.8 && st.y >= pl.y - 1 && st.y <= pl.y + 3) {
+                pr.cp++;
+                emit("g:cp", { id: p.id, cp: pr.cp });
+                if (pr.cp === cps.length - 1) {
+                  pr.t = now - t0;
+                  emit("g:finish", { id: p.id, t: pr.t });
+                  return;
+                }
+              }
+            }
+            if (st.y < plats[cps[pr.cp]].y - 8) {
+              pr.falls++;
+              teleport(p, spot(cps[pr.cp], p.slot));
+              emit("g:fall", { id: p.id, falls: pr.falls });
+            }
+          },
+          onAction() {
+          },
+          tick() {
+          },
+          done() {
+            return roster.every((r) => prog[r.id].t !== null || !(get(r.id) && get(r.id).connected));
+          },
+          ranking() {
+            const list = roster.map((r) => ({ id: r.id, ...prog[r.id], z: get(r.id) ? get(r.id).st.z : 0 }));
+            list.sort((a, b) => a.t !== null && b.t !== null ? a.t - b.t : a.t !== null ? -1 : b.t !== null ? 1 : b.cp - a.cp || b.z - a.z);
+            return list.map((a, i) => ({ id: a.id, rank: i + 1, value: a.t, detail: { cp: a.cp, falls: a.falls } }));
+          },
+          snapshot() {
+            return { progress: prog };
+          }
+        };
+      }
+    });
+    register({
+      id: "obstaculos",
+      durationMs: 1e5,
+      create({ roster, seed, get, emit, teleport }) {
+        const rnd = mulberry32(seed), N = 40, CP_EVERY = 10, GAP = 0.9;
+        const cps = [];
+        for (let i = 0; i < N; i += CP_EVERY) cps.push(i);
+        if (cps[cps.length - 1] !== N - 1) cps.push(N - 1);
+        const isCp = new Set(cps);
+        // checkpoints = plataformas grandes e seguras; as demais alternam: grande (obstaculo), pendulo, simples
+        const radius = (i) => isCp.has(i) ? 3 : [1.6, 2.8, 1.8, 1.7][i % 4];
+        const plats = [];
+        let z = 0;
+        for (let i = 0; i < N; i++) {
+          const r = radius(i);
+          if (i > 0) z += plats[i - 1].r * 1.155 + r * 1.155 + GAP;
+          plats.push({ x: r1(i === 0 || i === N - 1 ? 0 : Math.sin(i * 0.5) * 3 + (rnd() - 0.5) * 1.2), y: r1(i * 0.3), z: r1(z), r });
+        }
+        const spot = (i, slot) => ({ x: r1(plats[i].x + (slot - 1.5) * 1.2), y: r1(plats[i].y + 1), z: plats[i].z });
+        const prog = {};
+        roster.forEach((r) => {
+          prog[r.id] = { cp: 0, t: null, falls: 0 };
+        });
+        let t0 = 0;
+        return {
+          // os obstaculos sao desenhados e aplicados no cliente a partir de plataformas + seed (o relogio do servidor sincroniza todos)
+          blueprint: { type: "obstacles", seed: Math.abs(seed | 0) % 2147483646 + 1, platforms: plats, checkpoints: cps, killDepth: 8, spawns: [0, 1, 2, 3].map((s) => spot(0, s)) },
           start(now) {
             t0 = now;
           },

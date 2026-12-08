@@ -4435,12 +4435,12 @@ async function OBbuild(a){
   let geos=[],extra=[],M={red:OBmat(0xff4d5e),white:OBmat(0xf6f1e7),yellow:OBmat(0xffc83d),blue:OBmat(0x3d8bff),dark:OBmat(0x3a3550)};
   let box=(w,h,d,m,x,y,z,par)=>{let k=new ch(w,h,d);geos.push(k);let o=new It(k,M[m]);o.position.set(x,y,z);o.castShadow=o.receiveShadow=!0;(par||g).add(o);return o};
   let ballG=new Wd(.5,2);geos.push(ballG);
-  let obs=[],decor=[];
+  let obs=[],decor=[],big=0;
   for(let i=1;i<n-1;i++){
     let P=pl[i];if(cps.has(i))continue;
     let N=pl[i+1],dx=N.x-P.x,dz=N.z-P.z,dl=Math.hypot(dx,dz)||1;dx/=dl;dz/=dl;
     let p={x:dz,z:-dx},d={x:dx,z:dz},ry=Math.atan2(dx,dz);
-    let kind=P.r>=2.4?["s","w","p"][obs.length%3]:(P.r>=1.7&&i%2===0?"p":null);
+    let kind=P.r>=2.4?["s","w","p"][big++%3]:(P.r>=1.7&&i%8===2?"p":null);
     if(!kind)continue;
     let o={k:kind,P,p,d,y0:P.y,ph:rnd()*6.283};
     if(kind==="s"){
@@ -4450,7 +4450,7 @@ async function OBbuild(a){
       Object.assign(o,{h,L,w:(i%2?1:-1)*(1.15+.3*(i%3))});
     }else if(kind==="w"){
       let gr=new xt,A=Math.min(P.r-1.1,3);gr.position.set(P.x,P.y,P.z);gr.rotation.y=ry;g.add(gr);
-      box(2*A+3.2,.1,1,"dark",0,.05,0,gr);
+      box(2*A+2.2,.1,.9,"dark",0,.05,0,gr);
       let wl=new xt;gr.add(wl);
       box(2,1.1,.5,"red",0,.55,0,wl);box(2.04,.22,.54,"white",0,1.05,0,wl);box(2.04,.22,.54,"white",0,.3,0,wl);box(.5,1.3,.6,"yellow",0,.65,0,wl);
       Object.assign(o,{wl,A,om:1.5+.2*(i%3)});

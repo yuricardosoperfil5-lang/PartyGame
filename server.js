@@ -82,7 +82,7 @@ var require_minigames = __commonJS({
       ["entrega", "Entrega Expressa", "Pegue os pacotes e entregue no ponto certo."],
       ["giratorio", "Parque Girat\xF3rio", "Desvie dos obst\xE1culos girat\xF3rios."],
       ["memoria", "Mem\xF3ria Colorida", "Repita a sequ\xEAncia de cores do ch\xE3o."],
-      ["bola", "Bola Gigante", "Empurre a bola gigante at\xE9 o gol."]
+      ["bola", "Bola Gigante", "Dois times, uma bola gigante. Bata na bola e fa\xE7a mais gols que o outro time."]
     ].forEach(([id, name, desc]) => {
       MINIGAMES[id] = { id, name, desc, implemented: false, durationMs: 6e4 };
     });
@@ -277,6 +277,118 @@ var require_minigames = __commonJS({
         };
       }
     });
+    register({
+      id: "bola",
+      name: "Bola Gigante",
+      desc: "Dois times, uma bola gigante. Bata na bola e fa\xE7a mais gols que o outro time.",
+      durationMs: 9e4,
+      tickMs: 33,
+      // Futebol: a bola e os gols s\xE3o simulados AQUI (servidor); os clientes s\xF3 desenham e mandam posi\xE7\xE3o e chute.
+      create({ roster, get, emit, emitV, emitTo, teleport }) {
+        const HL = 20, HW = 12.5, GW = 3.8, GH = 2.5, GD = 2, R = 0.75, RP = 0.5, G = 24; // meia-largura/comprimento, gol, raio da bola e do jogador
+        const r2 = (v) => Math.round(v * 100) / 100, sgn = Math.sign;
+        const team = {}; roster.forEach((r, i) => { team[r.id] = i % 2; }); // times alternados: 0 = vermelho (ataca +z), 1 = azul (ataca -z)
+        const mem = [[], []]; roster.forEach((r) => mem[team[r.id]].push(r));
+        const spawnFor = (r) => { const t = team[r.id], k = mem[t].indexOf(r); return { x: r1((k - (mem[t].length - 1) / 2) * 4), y: 1, z: t ? 7 : -7 }; };
+        const spawns = [0, 1, 2, 3].map((s) => { const r = roster.find((q) => q.slot === s); return r ? spawnFor(r) : { x: 0, y: 1, z: 0 }; });
+        const b = { x: 0, y: R, z: 0, vx: 0, vy: 0, vz: 0 };
+        const score = [0, 0], pv = {}, pushAt = {}, bumpAt = {}, kickAt = {};
+        let last = 0, frozenUntil = 0, resetAt = 0, lastTouch = null, state = "play";
+        const mouth = (x, y) => Math.abs(x) < GW - 0.3 && y < GH - 0.2; // a bola s\xF3 passa pela boca do gol
+        const step = (dt) => {
+          b.vy -= G * dt; b.x += b.vx * dt; b.y += b.vy * dt; b.z += b.vz * dt;
+          if (b.y < R) { b.y = R; b.vy = b.vy < -2 ? -b.vy * 0.5 : 0; }
+          const f = Math.exp(-(b.y <= R + 0.02 ? 0.5 : 0.04) * dt); b.vx *= f; b.vz *= f; // atrito: rolando no ch\xE3o / no ar
+          const inGoal = Math.abs(b.z) > HL;
+          const sideX = inGoal ? GW - R * 0.5 : HW - R; // dentro do gol a rede lateral fica em x = \xB1GW
+          if (Math.abs(b.x) > sideX) { b.vx = -sgn(b.x) * Math.abs(b.vx) * 0.55; b.x = sgn(b.x) * sideX; }
+          if (Math.abs(b.z) > HL - R && Math.abs(b.z) < HL + 0.6 && !mouth(b.x, b.y)) { b.vz = -sgn(b.z) * Math.abs(b.vz) * 0.55; b.z = sgn(b.z) * (HL - R); } // linha de fundo, trave e travess\xE3o
+          if (Math.abs(b.z) > HL + GD - R) { b.vz = -sgn(b.z) * Math.abs(b.vz) * 0.2; b.z = sgn(b.z) * (HL + GD - R); } // fundo da rede
+          if (inGoal && b.y > GH - R) { b.y = GH - R; b.vy = -Math.abs(b.vy) * 0.3; } // teto da rede
+        };
+        const reset = (p) => { pv[p.id] = null; teleport(p, spawnFor(roster.find((r) => r.id === p.id))); };
+        const kickoff = (now) => {
+          Object.assign(b, { x: 0, y: R, z: 0, vx: 0, vy: 0, vz: 0 }); state = "play"; frozenUntil = now + 1200; lastTouch = null;
+          roster.forEach((r) => { const p = get(r.id); if (p && p.connected) reset(p); });
+          emit("g:kickoff", {});
+        };
+        const contacts = (now) => {
+          for (const r of roster) {
+            const p = get(r.id); if (!p || !p.connected) continue;
+            const v = pv[r.id] || { vx: 0, vz: 0 }, dx = b.x - p.st.x, dz = b.z - p.st.z, d = Math.hypot(dx, dz), min = R + RP;
+            if (d >= min || Math.abs(b.y - (p.st.y + 0.75)) > 1.4) continue;
+            const nx = d > 1e-3 ? dx / d : 1, nz = d > 1e-3 ? dz / d : 0;
+            b.x = p.st.x + nx * min; b.z = p.st.z + nz * min; lastTouch = r.id;
+            const vn = (b.vx - v.vx) * nx + (b.vz - v.vz) * nz; // velocidade relativa na dire\xE7\xE3o do contato
+            if (vn < 0) {
+              const j = -(1 + 0.6) * vn; // colis\xE3o quase el\xE1stica (massa do jogador 1, da bola 0,45)
+              b.vx += nx * j / 1.45; b.vz += nz * j / 1.45;
+              const rec = j * 0.45 / 1.45; // a bola tamb\xE9m empurra o jogador
+              if (rec > 1.2 && now - (pushAt[r.id] || 0) > 250) { pushAt[r.id] = now; emitTo(p, "g:push", { vx: r2(-nx * rec), vz: r2(-nz * rec), hit: rec > 4.5 }); }
+              if (j > 3) emitV("g:touch", { x: r2(b.x), z: r2(b.z), p: r2(j) });
+            }
+          }
+          const sp = Math.hypot(b.vx, b.vz); if (sp > 24) { b.vx *= 24 / sp; b.vz *= 24 / sp; }
+        };
+        const bump = (now) => { // jogador contra jogador: empurr\xE3o com troca de momento
+          for (let i = 0; i < roster.length; i++) for (let k = i + 1; k < roster.length; k++) {
+            const a = get(roster[i].id), c = get(roster[k].id); if (!a || !c || !a.connected || !c.connected) continue;
+            const dx = a.st.x - c.st.x, dz = a.st.z - c.st.z, d = Math.hypot(dx, dz); if (d >= 2 * RP || Math.abs(a.st.y - c.st.y) > 1.2) continue;
+            const key = a.id < c.id ? a.id + c.id : c.id + a.id; if (now - (bumpAt[key] || 0) < 350) continue; bumpAt[key] = now;
+            const nx = d > 1e-3 ? dx / d : 1, nz = d > 1e-3 ? dz / d : 0, va = pv[a.id] || { vx: 0, vz: 0 }, vc = pv[c.id] || { vx: 0, vz: 0 };
+            const j = Math.max(2.5, -((va.vx - vc.vx) * nx + (va.vz - vc.vz) * nz) * 0.85);
+            emitTo(a, "g:push", { vx: r2(nx * j), vz: r2(nz * j), hit: j > 4.5 }); emitTo(c, "g:push", { vx: r2(-nx * j), vz: r2(-nz * j), hit: j > 4.5 });
+          }
+        };
+        return {
+          blueprint: { type: "soccer", hl: HL, hw: HW, gw: GW, gh: GH, gd: GD, r: R, rp: RP, teams: team, ball: { x: 0, y: R, z: 0, vx: 0, vy: 0, vz: 0 }, spawns },
+          start(now) { last = now; frozenUntil = now + 500; },
+          onState(p, st, now) { // estima a velocidade do jogador (para colis\xF5es) e recoloca quem cair do campo
+            const o = pv[p.id];
+            if (!o) pv[p.id] = { x: st.x, z: st.z, t: now, vx: 0, vz: 0 };
+            else { const dt = (now - o.t) / 1000; if (dt > 0.01 && dt < 0.5) { o.vx += ((st.x - o.x) / dt - o.vx) * 0.6; o.vz += ((st.z - o.z) / dt - o.vz) * 0.6; } o.x = st.x; o.z = st.z; o.t = now; }
+            if (st.y < -8) reset(p);
+          },
+          onAction(p, type) { // bater na bola (e empurrar advers\xE1rios \xE0 frente)
+            if (type !== "kick" || state !== "play") return;
+            const t = Date.now(); if (t - (kickAt[p.id] || 0) < 450) return; kickAt[p.id] = t;
+            const dx = b.x - p.st.x, dz = b.z - p.st.z, d = Math.hypot(dx, dz) || 1, fx = Math.sin(p.st.ry), fz = Math.cos(p.st.ry);
+            const hitBall = t >= frozenUntil && d < R + RP + 0.9 && Math.abs(b.y - (p.st.y + 0.75)) < 1.6;
+            let power = 0;
+            if (hitBall) {
+              let ax = dx / d * 0.6 + fx * 0.4, az = dz / d * 0.6 + fz * 0.4; const al = Math.hypot(ax, az) || 1; ax /= al; az /= al;
+              const v = pv[p.id] || { vx: 0, vz: 0 }; power = 14 + Math.min(5, Math.hypot(v.vx, v.vz) * 0.6);
+              b.vx = ax * power + v.vx * 0.25; b.vz = az * power + v.vz * 0.25; b.vy = 4.5; lastTouch = p.id;
+            }
+            for (const r of roster) {
+              if (r.id === p.id || team[r.id] === team[p.id]) continue; const q = get(r.id); if (!q || !q.connected) continue;
+              const ox = q.st.x - p.st.x, oz = q.st.z - p.st.z, od = Math.hypot(ox, oz);
+              if (od < 1.6 && (ox * fx + oz * fz) / (od || 1) > 0.3) emitTo(q, "g:push", { vx: r2(ox / od * 7), vz: r2(oz / od * 7), hit: true });
+            }
+            emit("g:kick", { id: p.id, hit: hitBall, p: r2(power) });
+          },
+          tick(now) {
+            const dt = Math.min(0.1, (now - last) / 1000); last = now; if (dt <= 0) return;
+            if (state === "goal") { step(dt / 2); step(dt / 2); if (now >= resetAt) kickoff(now); }
+            else if (now >= frozenUntil) {
+              step(dt / 2); step(dt / 2); contacts(now);
+              if (Math.abs(b.z) > HL + R * 0.5 && Math.abs(b.x) < GW) { // gol!
+                const t = b.z > 0 ? 0 : 1; score[t]++; state = "goal"; resetAt = now + 2600;
+                emit("g:goal", { team: t, by: lastTouch, red: score[0], blue: score[1] });
+              }
+            }
+            bump(now);
+            emitV("g:ball", { x: r2(b.x), y: r2(b.y), z: r2(b.z), vx: r2(b.vx), vy: r2(b.vy), vz: r2(b.vz) });
+          },
+          done() { return false; },
+          ranking() { // por time: quem fez mais gols fica em 1\xBA (empate: todos em 1\xBA)
+            return roster.map((r) => ({ id: r.id, value: score[team[r.id]], rank: 1 + (score[1 - team[r.id]] > score[team[r.id]] ? 1 : 0), detail: { team: team[r.id], red: score[0], blue: score[1] } })).sort((a, b2) => a.rank - b2.rank);
+          },
+          snapshot() { return { ball: { x: r2(b.x), y: r2(b.y), z: r2(b.z), vx: r2(b.vx), vy: r2(b.vy), vz: r2(b.vz) }, score, state }; }
+        };
+      }
+    });
+
     module2.exports = { MINIGAMES, register, publicList };
   }
 });
@@ -487,6 +599,8 @@ var require_rooms = __commonJS({
           seed: Math.random() * 2 ** 31 | 0,
           get: (id) => this.find(id),
           emit: (e, d) => this.emit(e, d),
+          emitV: (e, d) => this.io.to(this.code).volatile.emit(e, d),
+          emitTo: (q, e, d) => this.emitTo(q, e, d),
           teleport: (q, pos) => {
             q.epoch++;
             Object.assign(q.st, pos, { t: Date.now() });
@@ -519,7 +633,7 @@ var require_rooms = __commonJS({
         this.endsAt = this.startedAt + this.def.durationMs;
         this.game.start(this.startedAt);
         this.emit("round:go", { startedAt: this.startedAt, endsAt: this.endsAt, serverNow: this.startedAt });
-        this.tickTimer = setInterval(() => this.tick(), 100);
+        this.tickTimer = setInterval(() => this.tick(), this.def.tickMs || 100);
       }
       tick() {
         const now = Date.now();

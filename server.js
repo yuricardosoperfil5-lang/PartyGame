@@ -73,15 +73,11 @@ var require_minigames = __commonJS({
       };
     }
     var rankDesc = (list, key) => list.map((a) => ({ id: a.id, value: a[key], rank: 1 + list.filter((o) => o[key] > a[key]).length })).sort((a, b) => a.rank - b.rank);
+    // Cat\xE1logo: somente minijogos implementados (os "em breve" foram removidos).
     [
       ["corrida", "Corrida nas Alturas", "Pule pelas plataformas at\xE9 o topo. Cair leva ao \xFAltimo checkpoint."],
       ["obstaculos", "Corrida de Obst\xE1culos", "Desvie de barras girat\xF3rias, muros e p\xEAndulos at\xE9 a chegada. Quem \xE9 atingido pode cair!"],
-      ["escorregadio", "Ch\xE3o Escorregadio", "Arena de gelo: derrube os outros e fique em p\xE9."],
       ["cristais", "Ca\xE7a aos Cristais", "Colete mais cristais que todo mundo antes do tempo acabar."],
-      ["instaveis", "Plataformas Inst\xE1veis", "As plataformas caem depois que voc\xEA pisa."],
-      ["entrega", "Entrega Expressa", "Pegue os pacotes e entregue no ponto certo."],
-      ["giratorio", "Parque Girat\xF3rio", "Desvie dos obst\xE1culos girat\xF3rios."],
-      ["memoria", "Mem\xF3ria Colorida", "Repita a sequ\xEAncia de cores do ch\xE3o."],
       ["bola", "Bola Gigante", "Dois times, uma bola gigante. Bata na bola e fa\xE7a mais gols que o outro time."]
     ].forEach(([id, name, desc]) => {
       MINIGAMES[id] = { id, name, desc, implemented: false, durationMs: 6e4 };
@@ -89,7 +85,7 @@ var require_minigames = __commonJS({
     var register = (def) => {
       MINIGAMES[def.id] = { ...MINIGAMES[def.id], implemented: true, ...def, durationMs: Math.round((def.durationMs || 6e4) * TIME_SCALE) };
     };
-    var publicList = () => Object.values(MINIGAMES).map(({ id, name, desc, implemented, durationMs }) => ({ id, name, desc, implemented, durationMs }));
+    var publicList = () => Object.values(MINIGAMES).filter((g) => g.implemented).map(({ id, name, desc, implemented, durationMs }) => ({ id, name, desc, implemented, durationMs }));
     register({
       id: "corrida",
       durationMs: 9e4,
@@ -400,13 +396,19 @@ var require_matchmaking = __commonJS({
     var { MINIGAMES } = require_minigames();
     var DEFAULT_ROUNDS = 4;
     var POINTS = [10, 7, 4, 2];
-    function pickMinigame(requested, history) {
+    var readyIds = () => Object.values(MINIGAMES).filter((g) => g.implemented).map((g) => g.id);
+    // Sorteia entre os minijogos escolhidos: prioriza os menos jogados na partida e evita repetir o anterior.
+    function pickMinigame(pool, history) {
       const ready = Object.values(MINIGAMES).filter((g) => g.implemented);
-      const asked = ready.find((g) => g.id === requested);
-      if (asked) return asked;
-      const pool = ready.filter((g) => g.id !== history[history.length - 1]);
-      const src = pool.length ? pool : ready;
-      return src[Math.floor(Math.random() * src.length)];
+      const list = Array.isArray(pool) ? pool : [pool];
+      let src = ready.filter((g) => list.includes(g.id));
+      if (!src.length) src = ready;
+      const count = (id) => history.filter((h) => h === id).length, prev = history[history.length - 1];
+      const min = Math.min(...src.map((g) => count(g.id)));
+      let cand = src.filter((g) => count(g.id) === min && g.id !== prev);
+      if (!cand.length) cand = src.filter((g) => g.id !== prev);
+      if (!cand.length) cand = src;
+      return cand[Math.floor(Math.random() * cand.length)];
     }
     var awardPoints = (ranking) => ranking.map((r) => ({ ...r, points: POINTS[r.rank - 1] || 1 }));
     var standings = (players) => [...players].sort((a, b) => b.total - a.total || a.nick.localeCompare(b.nick)).map((p, i) => ({ id: p.id, nick: p.nick, character: p.character, color: p.color, total: p.total, pos: i + 1 }));
@@ -414,7 +416,7 @@ var require_matchmaking = __commonJS({
       const max = Math.max(...players.map((p) => p.total));
       return players.filter((p) => p.total === max).map((p) => p.id);
     };
-    module2.exports = { DEFAULT_ROUNDS, POINTS, pickMinigame, awardPoints, standings, champions };
+    module2.exports = { DEFAULT_ROUNDS, POINTS, readyIds, pickMinigame, awardPoints, standings, champions };
   }
 });
 
@@ -427,7 +429,8 @@ var require_rooms = __commonJS({
     var { MINIGAMES, publicList } = require_minigames();
     var MAX_PLAYERS = 4;
     var COUNTDOWN_MS = 3500;
-    var RESULTS_MS = 9e3;
+    var RESULTS_MS = 7e3; // placar parcial entre minijogos (avança sozinho)
+    var FINAL_MS = 5e3; // placar da última rodada antes da tela final
     var GRACE_MS = 6e4;
     var EMPTY_TTL_MS = 3e5;
     var SNAP_HZ = 15;
@@ -447,9 +450,11 @@ var require_rooms = __commonJS({
         this.round = 0;
         this.totalRounds = M.DEFAULT_ROUNDS;
         this.history = [];
-        this.pick = "random";
+        this.pick = M.readyIds(); // minijogos escolhidos pelo anfitrião (sorteados a cada rodada)
         this.game = null;
         this.def = null;
+        this.nextDef = null;
+        this.nextAt = 0;
         this.blueprint = null;
         this.startAt = 0;
         this.startedAt = 0;
@@ -474,7 +479,11 @@ var require_rooms = __commonJS({
         return this.players.filter((p) => p.connected);
       }
       later(fn, ms) {
-        this.timers.push(setTimeout(fn, ms));
+        const t = setTimeout(() => {
+          this.timers = this.timers.filter((x) => x !== t);
+          fn();
+        }, ms);
+        this.timers.push(t);
       }
       state() {
         return {
@@ -504,7 +513,7 @@ var require_rooms = __commonJS({
           startedAt: this.startedAt,
           endsAt: this.endsAt,
           serverNow: Date.now(),
-          snapshot: this.phase === "playing" ? this.game.snapshot() : null,
+          snapshot: this.phase === "playing" && this.game ? this.game.snapshot() : null,
           results: this.phase === "results" ? this.results : null,
           final: this.phase === "final" ? this.final : null,
           positions: this.players.map((p) => ({ id: p.id, ...p.st }))
@@ -576,9 +585,13 @@ var require_rooms = __commonJS({
       }
       setup(p, d) {
         if (p.id !== this.hostId || this.phase !== "lobby") return err("not_allowed");
-        if (d.game !== void 0) {
-          const g = MINIGAMES[d.game];
-          this.pick = g && g.implemented ? g.id : "random";
+        const ready = M.readyIds();
+        if (Array.isArray(d.games)) {
+          const games = ready.filter((id) => d.games.includes(id));
+          if (!games.length) return err("need_game");
+          this.pick = games;
+        } else if (d.game !== void 0) {
+          this.pick = ready.includes(d.game) ? [d.game] : ready; // compatibilidade: "random" = todos
         }
         if (Number.isInteger(d.rounds)) this.totalRounds = Math.min(8, Math.max(1, d.rounds));
         this.push();
@@ -588,7 +601,21 @@ var require_rooms = __commonJS({
       start(p) {
         if (p.id !== this.hostId || this.phase !== "lobby") return err("not_allowed");
         if (this.live().length < (process.env.ALLOW_SOLO ? 1 : 2)) return err("need_players");
-        const def = M.pickMinigame(this.pick, this.history), now = Date.now();
+        // nova partida: a quantidade de rodadas fica travada at\xE9 o fim e o placar come\xE7a do zero
+        this.players.forEach((x) => {
+          x.total = 0;
+        });
+        this.round = 0;
+        this.history = [];
+        this.final = null;
+        this.beginRound(M.pickMinigame(this.pick, this.history));
+        return { ok: true };
+      }
+      beginRound(def) {
+        clearInterval(this.tickTimer);
+        const now = Date.now();
+        this.nextDef = null;
+        this.nextAt = 0;
         const roster = this.players.map((x) => ({ id: x.id, slot: x.slot }));
         this.def = def;
         this.round++;
@@ -615,16 +642,23 @@ var require_rooms = __commonJS({
         });
         this.phase = "countdown";
         this.startAt = now + COUNTDOWN_MS;
+        this.endsAt = 0;
+        const epochs = {};
+        this.players.forEach((x) => {
+          epochs[x.id] = x.epoch;
+        });
+        this.push();
         this.emit("round:countdown", {
           round: this.round,
           totalRounds: this.totalRounds,
           game: { id: def.id, name: def.name, desc: def.desc, durationMs: def.durationMs },
           blueprint: this.blueprint,
           startAt: this.startAt,
-          serverNow: now
+          serverNow: now,
+          epochs
+          // epoch atual de cada jogador: evita que o cliente envie posi\xE7\xF5es com epoch antigo a partir da 2\xAA rodada
         });
         this.later(() => this.go(), COUNTDOWN_MS);
-        return { ok: true };
       }
       go() {
         if (this.phase !== "countdown") return;
@@ -649,12 +683,18 @@ var require_rooms = __commonJS({
           const q = this.find(r.id);
           if (q) q.total += r.points;
         });
-        const last = this.round >= this.totalRounds;
+        const last = this.round >= this.totalRounds, now = Date.now();
+        const next = last ? null : M.pickMinigame(this.pick, this.history);
+        this.nextDef = next;
+        this.nextAt = now + (last ? FINAL_MS : RESULTS_MS);
         this.results = {
           round: this.round,
           totalRounds: this.totalRounds,
           game: this.def.id,
           last,
+          next: next && { id: next.id, name: next.name, desc: next.desc },
+          nextAt: this.nextAt,
+          serverNow: now,
           ranking: ranking.map((r) => {
             const q = this.find(r.id);
             return { ...r, nick: q ? q.nick : "?", total: q ? q.total : 0 };
@@ -662,10 +702,20 @@ var require_rooms = __commonJS({
           standings: M.standings(this.players)
         };
         this.emit("round:results", this.results);
-        this.later(() => last ? this.conclude() : this.toLobby(), RESULTS_MS);
+        this.push();
+        this.later(() => last ? this.conclude() : this.advance(), this.nextAt - now);
+      }
+      // Avan\xE7a automaticamente para o pr\xF3ximo minijogo, mantendo a pontua\xE7\xE3o acumulada.
+      advance() {
+        if (this.phase !== "results") return;
+        if (!this.live().length) return this.conclude();
+        this.beginRound(this.nextDef || M.pickMinigame(this.pick, this.history));
       }
       conclude() {
+        if (this.phase !== "results") return;
         this.phase = "final";
+        this.game = null;
+        this.nextDef = null;
         this.final = { standings: M.standings(this.players), champions: M.champions(this.players) };
         this.emit("festival:final", this.final);
         this.push();
@@ -673,7 +723,9 @@ var require_rooms = __commonJS({
       toLobby() {
         this.phase = "lobby";
         this.game = null;
+        this.def = null;
         this.blueprint = null;
+        this.results = null;
         this.push();
       }
       restart(p) {
@@ -709,7 +761,7 @@ var require_rooms = __commonJS({
         if (this.phase === "playing") this.game.onState(p, p.st, now);
       }
       onAction(p, m) {
-        if (this.phase === "playing" && m && typeof m.type === "string") this.game.onAction(p, m.type.slice(0, 16), m.data || {});
+        if (this.phase === "playing" && this.game && m && typeof m.type === "string") this.game.onAction(p, m.type.slice(0, 16), m.data || {});
       }
       snap() {
         const arr = [];
